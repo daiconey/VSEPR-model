@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VSEPRモデル シミュレーター</title>
+    <!-- Three.js 本体 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- カメラコントロール用 (OrbitControls) -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <!-- Tailwind CSS (UIスタイリング用) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111827; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        .glass-panel {
+            background: rgba(17, 24, 39, 0.8);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+    </style>
+</head>
+<body class="text-white font-sans antialiased">
+
+    <!-- 3D描画エリア -->
+    <div id="canvas-container"></div>
+
+    <!-- UIパネル -->
+    <div class="absolute top-4 left-4 p-6 rounded-xl glass-panel shadow-2xl w-80 z-10">
+        <h1 class="text-2xl font-bold mb-2 text-blue-400 tracking-tight">VSEPR 3D</h1>
+        <p class="text-sm text-gray-300 mb-4">電子対の反発による分子構造シミュレーター</p>
+        
+        <div class="space-y-4">
+            <!-- 追加ボタン -->
+            <div class="flex flex-col gap-2">
+                <button id="btn-add-bond" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold py-2 px-4 rounded transition-colors flex justify-between items-center">
+                    <span>➕ 共有電子対を追加</span>
+                    <span id="count-bond" class="bg-blue-800 px-2 rounded-full text-xs">0</span>
+                </button>
+                <button id="btn-add-lone" class="bg-yellow-600 hover:bg-yellow-500 text-white font-semibold py-2 px-4 rounded transition-colors flex justify-between items-center">
+                    <span>➕ 非共有電子対を追加</span>
+                    <span id="count-lone" class="bg-yellow-800 px-2 rounded-full text-xs">0</span>
+                </button>
+            </div>
+
+            <!-- 操作ボタン -->
+            <div class="flex gap-2">
+                <button id="btn-remove" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-4 rounded transition-colors text-sm">
+                    1つ戻す
+                </button>
+                <button id="btn-clear" class="flex-1 bg-red-700 hover:bg-red-600 text-white font-medium py-2 px-4 rounded transition-colors text-sm">
+                    リセット
+                </button>
+            </div>
+
+            <!-- 熱運動ギミック -->
+            <button id="btn-heat" class="w-full bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-400 hover:to-red-500 text-white font-bold py-2 px-4 rounded transition-all shadow-[0_0_10px_rgba(239,68,68,0.5)] hover:shadow-[0_0_15px_rgba(239,68,68,0.8)] flex justify-center items-center gap-2 active:scale-95">
+                <span>🔥 熱運動 (シェイク)</span>
+            </button>
+
+            <!-- 情報表示 -->
+            <div class="mt-4 p-4 bg-gray-800 rounded-lg border border-gray-700 relative overflow-hidden">
+                <!-- 装飾用の光彩 -->
+                <div class="absolute -top-10 -right-10 w-24 h-24 bg-blue-500 rounded-full blur-3xl opacity-20 pointer-events-none"></div>
+
+                <div class="text-xs text-gray-400 mb-1">立体数 (共有 + 非共有)</div>
+                <div id="info-sn" class="text-xl font-mono font-bold mb-3">0</div>
+                
+                <div class="grid grid-cols-2 gap-2 mb-3">
+                    <div>
+                        <div class="text-xs text-gray-400 mb-1">分子の形</div>
+                        <div id="info-shape" class="text-lg font-bold text-green-400">原子のみ</div>
+                    </div>
+                    <div>
+                        <div class="text-xs text-orange-300 mb-1">リアルタイム結合角</div>
+                        <div id="info-angle" class="text-lg font-bold text-yellow-400 font-mono">-</div>
+                    </div>
+                </div>
+
+                <div class="text-xs text-gray-400 mb-1">代表的な分子の例</div>
+                <div id="info-example" class="text-sm font-medium text-blue-300">-</div>
+            </div>
+            
+            <div class="text-xs text-gray-500 mt-2">
+                ※ドラッグで回転、スクロールでズームできます。<br>
+                ※立体数の上限は6です。
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- 設定値 ---
+        const MAX_PAIRS = 6;
+        const BOND_LENGTH = 3.0; // 中心原子からの距離
+        
+        // --- VSEPR理論に基づく反発係数の重み ---
+        // 非共有電子対(Lone Pair)は空間を広く占めるため反発力が強い
+        const REPULSION_BB = 1.0; // 共有 - 共有
+        const REPULSION_BL = 1.2; // 共有 - 非共有
+        const REPULSION_LL = 1.5; // 非共有 - 非共有
+
+        // --- 状態管理 ---
+        let pairs = []; // 電子対オブジェクトの配列
+        
+        // --- Three.js セットアップ ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        // 背景を薄暗いグラデーション風に見せるためのフォグ
+        scene.fog = new THREE.FogExp2(0x111827, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.set(0, 0, 12);
+
+        // --- カメラの中心オフセット設定（UIと重ならないように右へずらす） ---
+        function updateCameraOffset() {
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+            // 画面幅が十分ある(PC表示の)場合のみ、UIパネル(約350px)を避けて中心を右にずらす
+            if (w > 768) {
+                const offsetX = -175; // パネル幅の約半分をマイナス指定することで右にずらす
+                camera.setViewOffset(w, h, offsetX, 0, w, h);
+            } else {
+                if (camera.clearViewOffset) {
+                    camera.clearViewOffset();
+                }
+            }
+        }
+        updateCameraOffset();
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+
+        // --- 照明 ---
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(10, 20, 10);
+        scene.add(dirLight);
+
+        // --- マテリアル定義 ---
+        const centerMat = new THREE.MeshPhongMaterial({ color: 0x888888, shininess: 100 });
+        const bondAtomMat = new THREE.MeshPhongMaterial({ color: 0x3b82f6, shininess: 80 }); // Blue
+        const bondCylMat = new THREE.MeshPhongMaterial({ color: 0xcccccc });
+        const lonePairMat = new THREE.MeshPhongMaterial({ 
+            color: 0xeab308, // Yellow
+            transparent: true, 
+            opacity: 0.6,
+            shininess: 30
+        });
+
+        // --- 中心原子 ---
+        const centerGeo = new THREE.SphereGeometry(0.6, 32, 32);
+        const centerAtom = new THREE.Mesh(centerGeo, centerMat);
+        scene.add(centerAtom);
+
+        // --- ロジック: 電子対の追加と削除 ---
+
+        function addPair(type) {
+            if (pairs.length >= MAX_PAIRS) {
+                alert("立体数(電子対の合計)は最大6までです。");
+                return;
+            }
+
+            // ランダムな初期位置（完全に重なると反発力が計算できないため）
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos((Math.random() * 2) - 1);
+            const pos = new THREE.Vector3(
+                Math.sin(phi) * Math.cos(theta),
+                Math.sin(phi) * Math.sin(theta),
+                Math.cos(phi)
+            ).multiplyScalar(BOND_LENGTH);
+
+            const pairObj = {
+                type: type,
+                pos: pos,
+                velocity: new THREE.Vector3(0, 0, 0),
+                meshGroup: new THREE.Group() // 描画要素をまとめるグループ
+            };
+
+            if (type === 'bond') {
+                // 共有電子対 (結合 + 先端の原子)
+                const atomGeo = new THREE.SphereGeometry(0.5, 32, 32);
+                const atomMesh = new THREE.Mesh(atomGeo, bondAtomMat);
+                atomMesh.position.set(0, BOND_LENGTH, 0); // Y軸上に向けて作成
+
+                const cylGeo = new THREE.CylinderGeometry(0.15, 0.15, BOND_LENGTH, 16);
+                const cylMesh = new THREE.Mesh(cylGeo, bondCylMat);
+                cylMesh.position.set(0, BOND_LENGTH / 2, 0); // 中間点
+
+                pairObj.meshGroup.add(atomMesh);
+                pairObj.meshGroup.add(cylMesh);
+            } else {
+                // 非共有電子対 (風船/雲のような形)
+                // 球を引き伸ばしてバルーン状にする
+                const lobeGeo = new THREE.SphereGeometry(0.8, 32, 32);
+                const lobeMesh = new THREE.Mesh(lobeGeo, lonePairMat);
+                // ピボットを中心原子側にずらし、Y軸方向に引き伸ばす
+                lobeMesh.scale.set(1, 1.5, 1);
+                lobeMesh.position.set(0, BOND_LENGTH * 0.6, 0); 
+                pairObj.meshGroup.add(lobeMesh);
+            }
+
+            scene.add(pairObj.meshGroup);
+            pairs.push(pairObj);
+            updateUI();
+        }
+
+        function removeLastPair() {
+            if (pairs.length === 0) return;
+            const last = pairs.pop();
+            scene.remove(last.meshGroup);
+            updateUI();
+        }
+
+        function clearPairs() {
+            pairs.forEach(p => scene.remove(p.meshGroup));
+            pairs = [];
+            updateUI();
+        }
+
+        // --- 物理演算 (VSEPR 反発シミュレーション) ---
+        function applyHeat() {
+            // 全ての電子対にランダムな強い速度を与えて「熱運動」を再現
+            pairs.forEach(p => {
+                p.velocity.x += (Math.random() - 0.5) * 3.0;
+                p.velocity.y += (Math.random() - 0.5) * 3.0;
+                p.velocity.z += (Math.random() - 0.5) * 3.0;
+            });
+        }
+
+        function updatePhysics() {
+            const dt = 0.05; // タイムステップ
+            const damping = 0.85; // 減衰 (揺れを収束させる)
+
+            // 各電子対にかかる反発力を計算
+            for (let i = 0; i < pairs.length; i++) {
+                let force = new THREE.Vector3(0, 0, 0);
+                
+                for (let j = 0; j < pairs.length; j++) {
+                    if (i === j) continue;
+
+                    let diff = new THREE.Vector3().subVectors(pairs[i].pos, pairs[j].pos);
+                    let distSq = diff.lengthSq();
+                    
+                    // 距離が近すぎる場合の特異点(無限大)回避
+                    if (distSq < 0.1) distSq = 0.1; 
+
+                    // クーロン力に似た反発力 (F = k / r^2)
+                    let magnitude = 5.0 / distSq; 
+
+                    // VSEPRに基づく重み付け
+                    let weight = REPULSION_BB;
+                    const typeI = pairs[i].type;
+                    const typeJ = pairs[j].type;
+                    if (typeI === 'lone' && typeJ === 'lone') weight = REPULSION_LL;
+                    else if (typeI === 'lone' || typeJ === 'lone') weight = REPULSION_BL;
+
+                    diff.normalize().multiplyScalar(magnitude * weight);
+                    force.add(diff);
+                }
+
+                // 安定点（例: 直線形の180度）で完全に力が釣り合って停止してしまうのを防ぐための微小なノイズ
+                force.x += (Math.random() - 0.5) * 0.1;
+                force.y += (Math.random() - 0.5) * 0.1;
+                force.z += (Math.random() - 0.5) * 0.1;
+
+                // 速度の更新 (F = ma, 質量1とする)
+                pairs[i].velocity.add(force.multiplyScalar(dt));
+            }
+
+            // 位置の更新と拘束（常に中心から一定距離 BOND_LENGTH を保つ）
+            for (let i = 0; i < pairs.length; i++) {
+                let p = pairs[i];
+                p.pos.add(p.velocity);
+                
+                // 球面上に拘束
+                p.pos.normalize().multiplyScalar(BOND_LENGTH);
+                
+                // 速度の減衰
+                p.velocity.multiplyScalar(damping);
+
+                // メッシュの向きを更新 (中心原子からposの方向へ向かせる)
+                // GroupのY軸(0,1,0)がposの方向を向くように回転させる
+                const up = new THREE.Vector3(0, 1, 0);
+                p.meshGroup.quaternion.setFromUnitVectors(up, p.pos.clone().normalize());
+            }
+        }
+
+        // --- UIと形状判定の更新 ---
+        function updateUI() {
+            let bpCount = 0;
+            let lpCount = 0;
+            
+            pairs.forEach(p => {
+                if (p.type === 'bond') bpCount++;
+                else lpCount++;
+            });
+
+            document.getElementById('count-bond').innerText = bpCount;
+            document.getElementById('count-lone').innerText = lpCount;
+            
+            const sn = bpCount + lpCount;
+            document.getElementById('info-sn').innerText = sn;
+
+            let shapeName = "不明";
+            let exampleName = "-";
+
+            // VSEPR理論に基づく形状判定 (共有電子対と非共有電子対の数から決定)
+            if (sn === 0) { 
+                shapeName = "原子のみ"; 
+                exampleName = "単原子分子 (Ne, Arなど)";
+            }
+            else if (sn === 1) { 
+                shapeName = "直線形"; 
+                exampleName = "二原子分子 (H₂, HClなど)";
+            }
+            else if (sn === 2) {
+                if (bpCount === 2) { shapeName = "直線形 (180°)"; exampleName = "二酸化炭素 (CO₂), 塩化ベリリウム (BeCl₂)"; }
+                else { shapeName = "直線形"; exampleName = "-"; }
+            }
+            else if (sn === 3) {
+                if (bpCount === 3) { shapeName = "正三角形 (120°)"; exampleName = "三フッ化ホウ素 (BF₃)"; }
+                else if (bpCount === 2) { shapeName = "折れ線形 (< 120°)"; exampleName = "二酸化硫黄 (SO₂), オゾン (O₃)"; }
+                else { shapeName = "直線形"; exampleName = "-"; }
+            }
+            else if (sn === 4) {
+                if (bpCount === 4) { shapeName = "正四面体形 (109.5°)"; exampleName = "メタン (CH₄)"; }
+                else if (bpCount === 3) { shapeName = "三角錐形 (~107°)"; exampleName = "アンモニア (NH₃)"; }
+                else if (bpCount === 2) { shapeName = "折れ線形 (~104.5°)"; exampleName = "水 (H₂O)"; }
+                else { shapeName = "直線形"; exampleName = "フッ化水素 (HF) など"; }
+            }
+            else if (sn === 5) {
+                if (bpCount === 5) { shapeName = "三方両錐形"; exampleName = "五塩化リン (PCl₅)"; }
+                else if (bpCount === 4) { shapeName = "シーソー形"; exampleName = "四フッ化硫黄 (SF₄)"; }
+                else if (bpCount === 3) { shapeName = "T字形"; exampleName = "三フッ化塩素 (ClF₃)"; }
+                else if (bpCount === 2) { shapeName = "直線形"; exampleName = "二フッ化キセノン (XeF₂)"; }
+                else { shapeName = "直線形"; exampleName = "-"; }
+            }
+            else if (sn === 6) {
+                if (bpCount === 6) { shapeName = "正八面体形 (90°)"; exampleName = "六フッ化硫黄 (SF₆)"; }
+                else if (bpCount === 5) { shapeName = "四角錐形"; exampleName = "五フッ化ヨウ素 (IF₅)"; }
+                else if (bpCount === 4) { shapeName = "正方形 (90°)"; exampleName = "四フッ化キセノン (XeF₄)"; }
+                else { shapeName = "直線形"; exampleName = "-"; }
+            }
+
+            document.getElementById('info-shape').innerText = shapeName;
+            document.getElementById('info-example').innerText = exampleName;
+        }
+
+        // --- イベントリスナー ---
+        document.getElementById('btn-add-bond').addEventListener('click', () => addPair('bond'));
+        document.getElementById('btn-add-lone').addEventListener('click', () => addPair('lone'));
+        document.getElementById('btn-remove').addEventListener('click', removeLastPair);
+        document.getElementById('btn-clear').addEventListener('click', clearPairs);
+        document.getElementById('btn-heat').addEventListener('click', applyHeat);
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            updateCameraOffset();
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // --- アニメーションループ ---
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            // 物理演算を毎フレーム実行して位置を更新
+            updatePhysics();
+            
+            // --- ぷるぷる＆フワフワ演出 ---
+            const time = Date.now() * 0.005;
+            let bondPairs = [];
+
+            pairs.forEach((p, index) => {
+                if (p.type === 'lone') {
+                    // 非共有電子対(電子雲)がフワフワと脈動するアニメーション
+                    const scaleBase = 1.0;
+                    const pulse = Math.sin(time + index) * 0.08;
+                    // Y軸(長さ)は1.5ベース、XZ軸は1.0ベース
+                    p.meshGroup.children[0].scale.set(scaleBase + pulse, 1.5 + pulse, scaleBase + pulse);
+                } else if (p.type === 'bond') {
+                    bondPairs.push(p);
+                }
+            });
+
+            // --- リアルタイム結合角の計算 ---
+            if (bondPairs.length >= 2) {
+                // 最初の2つの共有電子対の角度を計算
+                const angleRad = bondPairs[0].pos.angleTo(bondPairs[1].pos);
+                let angleDeg = angleRad * (180 / Math.PI);
+                
+                // 丸め誤差対策
+                if (angleDeg > 179.9) angleDeg = 180.0;
+                
+                document.getElementById('info-angle').innerText = angleDeg.toFixed(1) + "°";
+            } else {
+                document.getElementById('info-angle').innerText = "-";
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // 初期化実行
+        updateUI();
+        animate();
+
+    </script>
+</body>
+</html>
